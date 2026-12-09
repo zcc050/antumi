@@ -141,8 +141,10 @@ process.on('exit', (code) => console.log(`[antumi-core] exiting with code ${code
 const paths = antumiPaths()
 await mkdir(paths.home, { recursive: true, mode: 0o700 })
 const homeLock = claimCoreHome(paths.home)
-// Built-in agent downloads install into a private prefix; make core (and its children) find them.
-process.env.PATH = [path.join(paths.home, 'npm-global', 'bin'), process.env.PATH].filter(Boolean).join(path.delimiter)
+// Built-in agent downloads install into a private prefix (Linux/macOS only); make core (and its children) find them.
+if (process.platform === 'linux' || process.platform === 'darwin') {
+  process.env.PATH = [path.join(paths.home, 'npm-global', 'bin'), process.env.PATH].filter(Boolean).join(path.delimiter)
+}
 if (!homeLock) {
   console.log(`[antumi-core] pid ${process.pid} found another core for this home`)
   process.exit(0)

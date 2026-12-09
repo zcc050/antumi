@@ -468,6 +468,16 @@ function DownloadableAgents() {
   const [prefix, setPrefix] = useState('')
   const [progress, setProgress] = useState<Partial<Record<AgentKind, AgentCliDownloadProgress>>>({})
   const [busy, setBusy] = useState<AgentKind | null>(null)
+  const [removing, setRemoving] = useState<AgentKind | null>(null)
+  const [error, setError] = useState<Partial<Record<AgentKind, string>>>({})
+  const clearProgress = (agent: AgentKind) => {
+    setProgress((current) => {
+      const next = { ...current }
+      delete next[agent]
+      return next
+    })
+  }
+  const setAgentError = (agent: AgentKind, message: string) => setError((current) => ({ ...current, [agent]: message }))
   const load = async () => {
     if (!rpc) return
     try {
@@ -483,6 +493,8 @@ function DownloadableAgents() {
       setProgress((current) => ({ ...current, [event.agent]: event }))
       if (event.phase === 'done' || event.phase === 'failed' || event.phase === 'cancelled') {
         setBusy(null)
+        if (event.phase === 'failed') setAgentError(event.agent, event.message ?? '安装失败')
+        if (event.phase === 'cancelled') clearProgress(event.agent)
         void load()
       }
     })
@@ -493,39 +505,80 @@ function DownloadableAgents() {
   const start = async (agent: AgentKind) => {
     if (!rpc) return
     setBusy(agent)
+    setAgentError(agent, '')
     setProgress((current) => ({ ...current, [agent]: { agent, phase: 'resolving', status: 'started', step: 0 } }))
-    try { await rpc.call('system.downloadAgentCli', { agent }) } catch { setBusy(null) }
+    try {
+      const result = await rpc.call('system.downloadAgentCli', { agent })
+      // The install runs to completion before this returns; progress events drive the row in between.
+      if (!result.ok) {
+        setBusy(null)
+        clearProgress(agent)
+        setAgentError(agent, result.message ?? result.code)
+      }
+    } catch (cause) {
+      setBusy(null)
+      clearProgress(agent)
+      setAgentError(agent, String((cause as { message?: string }).message ?? cause))
+    }
   }
-  const cancel = async (agent: AgentKind) => { try { await rpc?.call('system.cancelAgentCliDownload', { agent }) } catch { /* ignore */ } }
+  const cancel = async (agent: AgentKind) => {
+    try {
+      const result = await rpc?.call('system.cancelAgentCliDownload', { agent })
+      // Nothing was running (e.g. an earlier failure left the row mid-progress): reset it here.
+      if (result && result.code === 'NOT_RUNNING') {
+        setBusy(null)
+        clearProgress(agent)
+      }
+    } catch { /* ignore */ }
+  }
   const remove = async (agent: AgentKind) => {
     if (!rpc) return
-    setBusy(agent)
-    try { await rpc.call('system.removeAgentCli', { agent }) } finally { setBusy(null); void load() }
+    setRemoving(agent)
+    setAgentError(agent, '')
+    try {
+      const result = await rpc.call('system.removeAgentCli', { agent })
+      if (!result.ok) setAgentError(agent, result.code)
+    } catch (cause) {
+      setAgentError(agent, String((cause as { message?: string }).message ?? cause))
+    } finally {
+      setRemoving(null)
+      void load()
+    }
   }
   return (
-    <Group title="可下载安装（内置下载 Agent）" count={entries?.length ?? 0}>
+    <Group title="可下载安装（内置下载 Agent）" count={entries === null ? 1 : entries.length}>
       {entries === null && <p className="settings-row-description agent-list-note">加载中…</p>}
       {entries !== null && !platformOk && <p className="settings-row-description agent-list-note">当前平台不支持一键下载（仅 Linux/飞牛、macOS）。</p>}
       {entries?.map((entry) => {
+        if (entry.aliasOf) return null
         const live = progress[entry.agent]
-        const installing = busy === entry.agent || entry.status === 'installing' || (live !== undefined && ['resolving', 'install', 'verify'].includes(live.phase))
+        const installing = entry.status === 'installing' || (live !== undefined && ['resolving', 'install', 'verify'].includes(live.phase))
+        const lastError = error[entry.agent]
+        const versionText = entry.installedInPrefix
+          ? (entry.version ?? '已安装')
+          : entry.systemDetected
+            ? `系统安装${entry.version ? ` ${entry.version}` : ''}`
+            : entry.package
         return (
           <div key={entry.agent} className="settings-row agent-row">
             <span className="agent-row-icon" aria-hidden="true"><AgentIcon agent={entry.agent} /></span>
             <div className="settings-row-text">
               <div className="agent-row-head">
                 <span className="settings-row-label">{entry.label}</span>
-                <span className="agent-row-version mono">{entry.installed ? (entry.version ?? '已安装') : entry.package}</span>
+                <span className="agent-row-version mono">{versionText}</span>
               </div>
               {installing && live
-                ? <p className="settings-row-description"><progress value={live.step} max={4} /> {downloadPhaseText(live.phase)}{live.version ? ` · ${live.version}` : ''}{live.message ? ` · ${live.message}` : ''}</p>
-                : <p className="settings-row-description">{entry.installed ? '已安装到私有目录' : '未安装'}</p>}
+                ? <p className="settings-row-description" role="status" aria-live="polite"><progress value={live.step} max={4} aria-label="安装进度" /> {downloadPhaseText(live.phase)}{live.version ? ` · ${live.version}` : ''}{live.message ? ` · ${live.message}` : ''}</p>
+                : <p className="settings-row-description">{entry.installedInPrefix ? '已安装到私有目录' : entry.systemDetected ? '已在系统中安装（不由这里管理）' : entry.status === 'broken' ? '安装不完整，可重装' : '未安装'}</p>}
+              {lastError && <p className="settings-row-description err" role="status">{lastError}</p>}
             </div>
-            {installing
-              ? <button type="button" className="button" onClick={() => void cancel(entry.agent)}>取消</button>
-              : entry.installed
-                ? <button type="button" className="button" onClick={() => void remove(entry.agent)}>卸载</button>
-                : <button type="button" className="button primary" disabled={!platformOk} onClick={() => void start(entry.agent)}>安装</button>}
+            {removing === entry.agent
+              ? <button type="button" className="button" disabled>卸载中…</button>
+              : installing
+                ? <button type="button" className="button" onClick={() => void cancel(entry.agent)}>取消</button>
+                : entry.installedInPrefix
+                  ? <button type="button" className="button" onClick={() => void remove(entry.agent)}>卸载</button>
+                  : <button type="button" className="button" disabled={!platformOk} onClick={() => void start(entry.agent)}>安装</button>}
           </div>
         )
       })}

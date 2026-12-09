@@ -9,6 +9,8 @@ export type AgentNpmEntry = {
   readonly native: boolean
   /** 与另一个 agent 共用同一个 npm 包；已装则复用（workbuddy↔codebuddy） */
   readonly aliasOf?: AgentKind
+  /** package.json 里主入口 bin 的名字（避免靠键序取错，如 codebuddy 首键是 cbc） */
+  readonly bin?: string
   readonly label: string
 }
 
@@ -18,8 +20,8 @@ export const AGENT_NPM_CATALOG: Partial<Record<AgentKind, AgentNpmEntry>> = {
   opencode: { package: '@opencode/cli', native: true, label: 'OpenCode' },
   gemini: { package: '@google/gemini-cli', native: false, label: 'Gemini CLI' },
   kimi: { package: '@moonshot-ai/kimi-code', native: false, label: 'Kimi Code' },
-  codebuddy: { package: '@tencent-ai/codebuddy-code', native: false, label: 'CodeBuddy Code' },
-  workbuddy: { package: '@tencent-ai/codebuddy-code', native: false, label: 'WorkBuddy', aliasOf: 'codebuddy' },
+  codebuddy: { package: '@tencent-ai/codebuddy-code', native: false, label: 'CodeBuddy Code', bin: 'codebuddy' },
+  workbuddy: { package: '@tencent-ai/codebuddy-code', native: false, label: 'WorkBuddy', aliasOf: 'codebuddy', bin: 'codebuddy' },
   dsh: { package: '@deepseek-ai/dsh', native: false, label: 'DeepSeek Harness' },
   pi: { package: '@earendil-works/pi-coding-agent', native: false, label: 'Pi' },
   mcode: { package: '@minimax-ai/code', native: false, label: 'MiniMax Code' },

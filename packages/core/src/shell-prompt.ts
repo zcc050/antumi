@@ -5,7 +5,12 @@ import path from 'node:path'
 // look at COLORTERM and TERM_PROGRAM, and macOS's ls colours only with CLICOLOR, unless the user
 // has said otherwise.
 export function terminalEnv(env: NodeJS.ProcessEnv = process.env): Record<string, string> {
-  return { COLORTERM: 'truecolor', TERM_PROGRAM: 'Antumi', ...(env.CLICOLOR === undefined ? { CLICOLOR: '1' } : {}) }
+  return {
+    COLORTERM: 'truecolor', TERM_PROGRAM: 'Antumi',
+    ...(env.CLICOLOR === undefined ? { CLICOLOR: '1' } : {}),
+    // The terminal runs under the daemon, whose own PATH lacks the built-in download prefix; pass core's.
+    ...(env.PATH ? { PATH: env.PATH } : {}),
+  }
 }
 
 // zsh reads its startup files from ZDOTDIR. Pointed at these, it still reads the user's own,
