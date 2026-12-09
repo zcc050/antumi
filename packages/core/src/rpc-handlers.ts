@@ -10,6 +10,7 @@ import { agentWork } from './agent-work'
 import type { AgentMemoryService } from './agent-memory-service'
 import { AgentMemoryReviews } from './agent-memory-review'
 import type { AgentCliMaintenance } from './agent-cli-maintenance'
+import type { AgentCliDownloadService } from './agent-cli-download-service'
 import { suggestForProject } from './project-config-suggest'
 import { describeProjects } from './project-choices'
 import { EMPTY_BASELINE, type SmallModelStore } from './small-model-store'
@@ -167,7 +168,8 @@ export function createRpcHandlers(
   workbuddyPlugins?: WorkbuddyPlugins,
   discussionPresets?: DiscussionPresetService,
   taskCalls?: TaskCallService,
-  codingRules?: CodingRuleService
+  codingRules?: CodingRuleService,
+  cliDownloader?: AgentCliDownloadService
 ): RpcHandlers {
   const savingChannels = new Set<ChannelInput>()
   const profileDeletionDependencies = (id: string) => (related: readonly Conversation[]): AgentProfileDeletionBlocker[] => {
@@ -1015,6 +1017,10 @@ export function createRpcHandlers(
     'system.upgradeAgentCli': ({ agent }) => maintenance().upgrade(agent),
     'system.cancelAgentCliUpgrade': ({ agent }) => maintenance().cancel(agent),
     'system.environment': ({ refresh }) => environment.check(refresh ?? false),
+    'system.agentCliCatalog': async () => cliDownloader!.catalog(await maintenance().list()),
+    'system.downloadAgentCli': ({ agent }) => cliDownloader!.start(agent),
+    'system.cancelAgentCliDownload': ({ agent }) => cliDownloader!.cancel(agent),
+    'system.removeAgentCli': ({ agent }) => cliDownloader!.remove(agent),
     'system.installAgentCli': ({ agent }) => cliInstaller.install(agent),
     'tasks.list': ({ status }) => service.list(status),
     'tasks.get': ({ id }) => service.get(id),

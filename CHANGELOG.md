@@ -4,6 +4,10 @@
 
 ## 未发布
 
+### 新功能
+
+- 设置 → 智能体新增「可下载安装」：Claude Code、Codex 等 11 个 CLI 可一键下载装进 Antumi 私有目录，带进度、可取消与卸载（仅 Linux/飞牛、macOS）。
+
 ### 改进
 
 - Antumi 中转的安装脚本可换端口：执行前 `export ANTUMI_BRIDGE_PORT=8443`；重新执行脚本升级时保留原来的端口。
