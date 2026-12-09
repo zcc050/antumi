@@ -47,6 +47,7 @@ import packageJson from '../package.json' with { type: 'json' }
 import { removeCoreEndpoint, antumiPaths, writeCoreEndpoint } from '@antumi/protocol/node'
 import { adapterOf } from './agents'
 import { EnvironmentService } from './environment-check'
+import { AgentCliDownloadService } from './agent-cli-download-service'
 import { AgentRunStore } from './agent-run-store'
 import { ChatTurnStore } from './chat-turn-store'
 import { SmallModelStore } from './small-model-store'
@@ -140,6 +141,8 @@ process.on('exit', (code) => console.log(`[antumi-core] exiting with code ${code
 const paths = antumiPaths()
 await mkdir(paths.home, { recursive: true, mode: 0o700 })
 const homeLock = claimCoreHome(paths.home)
+// Built-in agent downloads install into a private prefix; make core (and its children) find them.
+process.env.PATH = [path.join(paths.home, 'npm-global', 'bin'), process.env.PATH].filter(Boolean).join(path.delimiter)
 if (!homeLock) {
   console.log(`[antumi-core] pid ${process.pid} found another core for this home`)
   process.exit(0)
@@ -842,6 +845,11 @@ const cliMaintenance = new AgentCliMaintenance(paths.database, {
 
 terminals.onBeforeCloseUpgrade(() => cliMaintenance.reconcile())
 
+const cliDownloader = new AgentCliDownloadService(
+  (progress) => server?.broadcast('system.agentCliDownloadProgress', progress),
+  () => environment.check(true)
+)
+
 const accounts = new AgentAccountStore(paths.agentAccounts, paths.agentAccountHomes, {
   signIn: (argv, env, title, agent, cwd, unsetEnv) => terminals.signIn(argv, env, title, agent, cwd, unsetEnv),
   waitForExit: (id) => terminals.waitForExit(id),
@@ -1491,7 +1499,7 @@ server = await startRpcServer({
     sweeper: attachmentSweeper
   }, terminals, worktrees, browser, awake, terminalCommands, limits, runs, turns, chatSettings, environment, schedules, chatCommands, routines, discussions, wire, () => { server?.broadcast('git.changed', {}); profiles.tick() }, squads, todos, plugins, skills, mcpServers, smallModels, projectConfigs, modelProviders, sessionImports, accounts, cliMaintenance, analytics, automation, pets, new ProjectStar(sources), profiles, bookmarks, browserHistory, sourceUpdates,
     // Each client gets the links on hosts it reads (pull-request-readers).
-    { store: pullRequestStore, changed: (taskId, links) => server?.connections.forEach((connection) => connection.notify('pullRequests.changed', { taskId, links: linksFor(connection, links) })), ready: (service) => { pullRequests.current = service } }, browserSites, mobile, channels, squadCalls, writeback, agentProxy, wechat, memories, danmakuCorpus, workbuddy.plugins, discussionPresets, taskCalls, codingRules)
+    { store: pullRequestStore, changed: (taskId, links) => server?.connections.forEach((connection) => connection.notify('pullRequests.changed', { taskId, links: linksFor(connection, links) })), ready: (service) => { pullRequests.current = service } }, browserSites, mobile, channels, squadCalls, writeback, agentProxy, wechat, memories, danmakuCorpus, workbuddy.plugins, discussionPresets, taskCalls, codingRules, cliDownloader)
 })
 await writeCoreEndpoint({ port: server.port, token, pid: process.pid, protocolVersion: PROTOCOL_VERSION, version: packageJson.version })
 console.log(`[antumi-core] pid ${process.pid} published endpoint after ${process.uptime().toFixed(1)}s`)

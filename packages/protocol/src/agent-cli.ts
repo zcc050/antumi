@@ -28,3 +28,45 @@ export type AgentCliUpgrade = z.infer<typeof AgentCliUpgrade>
 export function initialAgentCliStatus(agent: z.infer<typeof AgentKind>): AgentCliStatus {
   return { agent, revision: 0, currentVersion: null, latestVersion: null, path: null, channel: 'unknown', availability: 'unknown', canUpgrade: false, phase: 'idle', error: null, checkedAt: null, terminalId: null, blockers: [], upgradeCommand: null, compatibility: null }
 }
+
+// Built-in agent download: one row of the downloadable catalog, its status, and progress.
+export const AgentCliCatalogEntry = z.object({
+  agent: AgentKind,
+  label: z.string(),
+  package: z.string(),
+  native: z.boolean(),
+  aliasOf: AgentKind.nullable(),
+  installed: z.boolean(),
+  version: z.string().nullable(),
+  status: z.enum(['not-installed', 'installing', 'installed', 'broken']),
+  platformSupported: z.boolean()
+})
+export type AgentCliCatalogEntry = z.infer<typeof AgentCliCatalogEntry>
+
+export const AgentCliCatalog = z.object({
+  entries: z.array(AgentCliCatalogEntry),
+  prefix: z.string(),
+  registry: z.string()
+})
+export type AgentCliCatalog = z.infer<typeof AgentCliCatalog>
+
+export const AgentCliDownloadResult = z.object({
+  ok: z.boolean(),
+  code: z.string(),
+  agent: AgentKind,
+  version: z.string().optional(),
+  message: z.string().optional()
+})
+export type AgentCliDownloadResult = z.infer<typeof AgentCliDownloadResult>
+
+export const AgentCliDownloadProgress = z.object({
+  agent: AgentKind,
+  phase: z.enum(['resolving', 'install', 'verify', 'done', 'failed', 'cancelled']),
+  status: z.enum(['started', 'completed', 'failed']),
+  step: z.number().int().min(0).max(4),
+  package: z.string().optional(),
+  version: z.string().optional(),
+  message: z.string().optional(),
+  log: z.string().optional()
+})
+export type AgentCliDownloadProgress = z.infer<typeof AgentCliDownloadProgress>

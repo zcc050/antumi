@@ -1,7 +1,7 @@
 import { SupportActions } from './ContactAuthor'
 import { getLocale, t, tr } from '../i18n'
 import { useEffect, useId, useState, type ReactNode } from 'react'
-import { AGENT_KINDS, AUTO_BACKEND, agentDescriptor, agentReadiness, backendChoice, backendChoices, type AgentCliInstallation, type AgentKind, type DetectedAgent, type EnvironmentCheck } from '@antumi/protocol'
+import { AGENT_KINDS, AUTO_BACKEND, agentDescriptor, agentReadiness, backendChoice, backendChoices, type AgentCliInstallation, type AgentCliCatalogEntry, type AgentCliDownloadProgress, type AgentKind, type DetectedAgent, type EnvironmentCheck } from '@antumi/protocol'
 import { refreshAgentCli, upgradeAgentCli, cancelAgentCliUpgrade, selectConversation, installAgentCli, refreshEnvironment, showTerminal, setChatSettings, useCore } from '../core-store'
 import { cliStatusText, cliErrorText, cliBackendOutdated, cliChannelText, cliCompatibilityText } from '../agent-cli-text'
 import { checkStatusText } from '../environment-text'
@@ -442,7 +442,94 @@ export function InstalledAgentsSettings() {
           </ul>
         </details>
       )}
+      <DownloadableAgents />
       <IntegrationHelp kind="agent" />
     </div>
+  )
+}
+
+function downloadPhaseText(phase: AgentCliDownloadProgress['phase']): string {
+  switch (phase) {
+    case 'resolving': return '准备中'
+    case 'install': return '下载安装中'
+    case 'verify': return '校验中'
+    case 'done': return '完成'
+    case 'failed': return '失败'
+    case 'cancelled': return '已取消'
+    default: return String(phase)
+  }
+}
+
+// Built-in agent download: the npm-distributable catalog, one-click install into a private prefix, with progress.
+function DownloadableAgents() {
+  const rpc = useCore((s) => s.rpc)
+  const supported = rpc?.features.includes('agent-cli-download') ?? false
+  const [entries, setEntries] = useState<AgentCliCatalogEntry[] | null>(null)
+  const [prefix, setPrefix] = useState('')
+  const [progress, setProgress] = useState<Partial<Record<AgentKind, AgentCliDownloadProgress>>>({})
+  const [busy, setBusy] = useState<AgentKind | null>(null)
+  const load = async () => {
+    if (!rpc) return
+    try {
+      const result = await rpc.call('system.agentCliCatalog', {})
+      setEntries(result.entries)
+      setPrefix(result.prefix)
+    } catch { /* core without the feature or a transient error: leave the section empty */ }
+  }
+  useEffect(() => { if (supported) void load() }, [supported, rpc])
+  useEffect(() => {
+    if (!rpc || !supported) return
+    const off = rpc.on('system.agentCliDownloadProgress', (event) => {
+      setProgress((current) => ({ ...current, [event.agent]: event }))
+      if (event.phase === 'done' || event.phase === 'failed' || event.phase === 'cancelled') {
+        setBusy(null)
+        void load()
+      }
+    })
+    return off
+  }, [rpc, supported])
+  if (!supported) return null
+  const platformOk = entries ? entries.some((entry) => entry.platformSupported) : true
+  const start = async (agent: AgentKind) => {
+    if (!rpc) return
+    setBusy(agent)
+    setProgress((current) => ({ ...current, [agent]: { agent, phase: 'resolving', status: 'started', step: 0 } }))
+    try { await rpc.call('system.downloadAgentCli', { agent }) } catch { setBusy(null) }
+  }
+  const cancel = async (agent: AgentKind) => { try { await rpc?.call('system.cancelAgentCliDownload', { agent }) } catch { /* ignore */ } }
+  const remove = async (agent: AgentKind) => {
+    if (!rpc) return
+    setBusy(agent)
+    try { await rpc.call('system.removeAgentCli', { agent }) } finally { setBusy(null); void load() }
+  }
+  return (
+    <Group title="可下载安装（内置下载 Agent）" count={entries?.length ?? 0}>
+      {entries === null && <p className="settings-row-description agent-list-note">加载中…</p>}
+      {entries !== null && !platformOk && <p className="settings-row-description agent-list-note">当前平台不支持一键下载（仅 Linux/飞牛、macOS）。</p>}
+      {entries?.map((entry) => {
+        const live = progress[entry.agent]
+        const installing = busy === entry.agent || entry.status === 'installing' || (live !== undefined && ['resolving', 'install', 'verify'].includes(live.phase))
+        return (
+          <div key={entry.agent} className="settings-row agent-row">
+            <span className="agent-row-icon" aria-hidden="true"><AgentIcon agent={entry.agent} /></span>
+            <div className="settings-row-text">
+              <div className="agent-row-head">
+                <span className="settings-row-label">{entry.label}</span>
+                <span className="agent-row-version mono">{entry.installed ? (entry.version ?? '已安装') : entry.package}</span>
+              </div>
+              {installing && live
+                ? <p className="settings-row-description"><progress value={live.step} max={4} /> {downloadPhaseText(live.phase)}{live.version ? ` · ${live.version}` : ''}{live.message ? ` · ${live.message}` : ''}</p>
+                : <p className="settings-row-description">{entry.installed ? '已安装到私有目录' : '未安装'}</p>}
+            </div>
+            {installing
+              ? <button type="button" className="button" onClick={() => void cancel(entry.agent)}>取消</button>
+              : entry.installed
+                ? <button type="button" className="button" onClick={() => void remove(entry.agent)}>卸载</button>
+                : <button type="button" className="button primary" disabled={!platformOk} onClick={() => void start(entry.agent)}>安装</button>}
+          </div>
+        )
+      })}
+      <p className="settings-row-description agent-list-note">私有目录：{prefix || '（未连接）'}</p>
+    </Group>
   )
 }
