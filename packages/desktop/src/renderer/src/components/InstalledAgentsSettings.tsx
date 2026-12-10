@@ -551,7 +551,7 @@ function DownloadableAgents() {
     }
   }
   return (
-    <Group title="可下载安装（内置下载 Agent）" count={entries === null ? 1 : entries.length}>
+    <Group title="可下载安装（内置下载 Agent）" count={entries === null || loadFailed ? 1 : entries.length}>
       {entries === null && !loadFailed && <p className="settings-row-description agent-list-note">加载中…</p>}
       {loadFailed && <p className="settings-row-description agent-list-note">无法读取可下载目录（core 可能不支持或连接异常）。</p>}
       {entries !== null && !platformOk && <p className="settings-row-description agent-list-note">当前平台不支持一键下载（仅 Linux/macOS）。</p>}
