@@ -37,6 +37,10 @@ export const AgentCliCatalogEntry = z.object({
   native: z.boolean(),
   aliasOf: AgentKind.nullable(),
   installed: z.boolean(),
+  /** 装在 Antumi 私有 prefix 里（可由本功能卸载） */
+  installedInPrefix: z.boolean(),
+  /** 只被维护服务在系统 PATH/安装目录里探测到（不归本功能管理） */
+  systemDetected: z.boolean(),
   version: z.string().nullable(),
   status: z.enum(['not-installed', 'installing', 'installed', 'broken']),
   platformSupported: z.boolean()
@@ -67,6 +71,8 @@ export const AgentCliDownloadProgress = z.object({
   package: z.string().optional(),
   version: z.string().optional(),
   message: z.string().optional(),
-  log: z.string().optional()
+  log: z.string().optional(),
+  registry: z.string().optional(),
+  executable: z.string().optional()
 })
 export type AgentCliDownloadProgress = z.infer<typeof AgentCliDownloadProgress>

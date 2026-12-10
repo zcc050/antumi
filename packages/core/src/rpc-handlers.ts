@@ -1017,10 +1017,22 @@ export function createRpcHandlers(
     'system.upgradeAgentCli': ({ agent }) => maintenance().upgrade(agent),
     'system.cancelAgentCliUpgrade': ({ agent }) => maintenance().cancel(agent),
     'system.environment': ({ refresh }) => environment.check(refresh ?? false),
-    'system.agentCliCatalog': async () => cliDownloader!.catalog(await maintenance().list()),
-    'system.downloadAgentCli': ({ agent }) => cliDownloader!.start(agent),
-    'system.cancelAgentCliDownload': ({ agent }) => cliDownloader!.cancel(agent),
-    'system.removeAgentCli': ({ agent }) => cliDownloader!.remove(agent),
+    'system.agentCliCatalog': async () => {
+      if (!cliDownloader) throw new Rejection('agent-cli-download-unavailable', '此 core 不支持内置下载')
+      return cliDownloader.catalog(await maintenance().list())
+    },
+    'system.downloadAgentCli': ({ agent }) => {
+      if (!cliDownloader) throw new Rejection('agent-cli-download-unavailable', '此 core 不支持内置下载')
+      return cliDownloader.start(agent)
+    },
+    'system.cancelAgentCliDownload': ({ agent }) => {
+      if (!cliDownloader) throw new Rejection('agent-cli-download-unavailable', '此 core 不支持内置下载')
+      return cliDownloader.cancel(agent)
+    },
+    'system.removeAgentCli': ({ agent }) => {
+      if (!cliDownloader) throw new Rejection('agent-cli-download-unavailable', '此 core 不支持内置下载')
+      return cliDownloader.remove(agent)
+    },
     'system.installAgentCli': ({ agent }) => cliInstaller.install(agent),
     'tasks.list': ({ status }) => service.list(status),
     'tasks.get': ({ id }) => service.get(id),

@@ -45,6 +45,9 @@ const runtimeLibc = (): 'musl' | 'glibc' => {
   return process.platform === 'linux' && !header?.glibcVersionRuntime ? 'musl' : 'glibc'
 }
 
+// Computed once: catalog() resolves every agent on the settings page, and getReport() is not cheap.
+const TARGET = { platform: process.platform, arch: process.arch, libc: runtimeLibc() }
+
 export function resolveInstallPrefix(home: string = antumiHome()): string {
   return path.join(home, 'npm-global')
 }
@@ -53,6 +56,9 @@ function buildEnv(): NodeJS.ProcessEnv {
   const poisoned = new Set([
     'npm_config_prefix', 'npm_config_global', 'npm_config_cache',
     'npm_config_userconfig', 'npm_config_globalconfig', 'npm_config_local_prefix',
+    'npm_config_proxy', 'npm_config_https_proxy', 'npm_config_noproxy', 'npm_config_nginx_proxy',
+    // A node process would load these before any package: npm itself runs on node.
+    'node_options', 'node_path',
   ])
   const env: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(process.env)) {
@@ -96,12 +102,12 @@ function nativeLayout(entry: AgentNpmEntry, opts: LayoutOpts) {
 export function resolveBinaryPath(agent: AgentKind, opts: Partial<LayoutOpts> = {}): string | null {
   const entry = npmEntryOf(agent)
   if (!entry) return null
-  const platform = opts.platform ?? process.platform
+  const platform = opts.platform ?? TARGET.platform
   if (!isSupportedPlatform(platform)) return null
   const prefix = opts.prefix ?? resolveInstallPrefix()
   if (!path.isAbsolute(prefix)) return null
-  const arch = opts.arch ?? process.arch
-  const libc = opts.libc ?? runtimeLibc()
+  const arch = opts.arch ?? TARGET.arch
+  const libc = opts.libc ?? TARGET.libc
   const native = nativeLayout(entry, { prefix, platform, arch, libc })
   if (native === undefined) return null
   if (native) return native.executable
@@ -109,9 +115,12 @@ export function resolveBinaryPath(agent: AgentKind, opts: Partial<LayoutOpts> = 
   try {
     const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as { bin?: string | Record<string, string> }
     const binField = pkgJson.bin
+    const fallback = path.basename(entry.package)
     const binName = typeof binField === 'string'
-      ? path.basename(binField)
-      : binField ? (Object.keys(binField)[0] ?? path.basename(entry.package)) : path.basename(entry.package)
+      ? fallback
+      : binField
+        ? (entry.bin ? binField[entry.bin] : undefined) ?? Object.keys(binField)[0] ?? fallback
+        : fallback
     return path.join(prefix, 'bin', binName)
   } catch {
     return path.join(prefix, 'bin', path.basename(entry.package))
@@ -185,12 +194,22 @@ export async function installAgent(agent: AgentKind, options: {
   const args = [
     'install', '--global', '--ignore-scripts', '--prefix', prefix,
     '--registry', registry, '--cache', path.join(prefix, '.npm-cache'),
-    '--no-audit', '--no-fund', entry.package,
+    '--userconfig', '/dev/null', '--no-audit', '--no-fund', entry.package,
   ]
   const exec: ExecImpl = options.execFileImpl ?? (execFile as unknown as ExecImpl)
   const run = (file: string, argv: string[]) => exec(file, argv, {
     timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024, shell: false, env: buildEnv(), signal: options.signal,
   })
+
+  // A desktop user often has no npm; say so instead of failing with a bare ENOENT later.
+  try {
+    await run(npmPath, ['--version'])
+  } catch (error) {
+    const code = (error as { code?: string }).code
+    const missing = code === 'ENOENT' || code === 'ENOTFOUND' || code === 'EACCES'
+    emit(options.onProgress, { agent, phase: 'failed', status: 'failed', step: 1, message: missing ? '未找到 npm' : 'npm 无法运行' })
+    return { ok: false, code: missing ? 'NPM_MISSING' : 'NPM_UNAVAILABLE', agent, message: missing ? '未找到 npm：请先安装 Node.js/npm，或设置 ANTUMI_NPM_PATH' : 'npm 无法运行' }
+  }
 
   emit(options.onProgress, { agent, phase: 'install', status: 'started', step: 1, package: entry.package, registry: redactRegistry(registry), message: `安装 ${entry.package}` })
   try {
@@ -205,7 +224,7 @@ export async function installAgent(agent: AgentKind, options: {
     }
     const timedOut = err.killed === true || err.code === 'ETIMEDOUT'
     const log = scrub(registry, `${err.stdout ?? ''}\n${err.stderr ?? ''}`)
-    emit(options.onProgress, { agent, phase: 'failed', status: 'failed', step: 1, message: err.message, log })
+    emit(options.onProgress, { agent, phase: 'failed', status: 'failed', step: 1, message: scrub(registry, err.message), log })
     return { ok: false, code: timedOut ? 'INSTALL_TIMEOUT' : 'INSTALL_FAILED', agent, message: scrub(registry, err.message), exitCode: typeof err.code === 'number' ? err.code : null, log }
   }
 
@@ -220,11 +239,19 @@ export async function installAgent(agent: AgentKind, options: {
       emit(options.onProgress, { agent, phase: 'failed', status: 'failed', step: 3, message: '版本命令无输出' })
       return { ok: false, code: 'VERIFICATION_FAILED', agent, message: 'CLI 版本命令无输出' }
     }
+    if (options.signal?.aborted) {
+      emit(options.onProgress, { agent, phase: 'cancelled', status: 'failed', step: 4, message: '已取消' })
+      return { ok: false, code: 'CANCELLED', agent, message: '已取消' }
+    }
     emit(options.onProgress, { agent, phase: 'done', status: 'completed', step: 4, version, executable })
     return { ok: true, code: 'INSTALLED', agent, package: entry.package, prefix, executable, version }
   } catch (error) {
-    const err = error as { message?: string; stdout?: string; stderr?: string }
-    emit(options.onProgress, { agent, phase: 'failed', status: 'failed', step: 3, message: err.message })
+    const err = error as { message?: string; name?: string; code?: string; stdout?: string; stderr?: string }
+    if (err.name === 'AbortError' || err.code === 'ABORT_ERR') {
+      emit(options.onProgress, { agent, phase: 'cancelled', status: 'failed', step: 3, message: '已取消' })
+      return { ok: false, code: 'CANCELLED', agent, message: '已取消' }
+    }
+    emit(options.onProgress, { agent, phase: 'failed', status: 'failed', step: 3, message: scrub(registry, err.message) })
     return { ok: false, code: 'VERIFICATION_FAILED', agent, message: scrub(registry, err.message), log: scrub(registry, `${err.stdout ?? ''}\n${err.stderr ?? ''}`) }
   }
 }
