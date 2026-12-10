@@ -9,3 +9,5 @@ dist/
 .env*
 .idea/
 work/
+
+packages/web/dist/

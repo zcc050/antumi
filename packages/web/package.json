@@ -1,0 +1,11 @@
+{
+  "name": "@antumi/web",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Antumi 浏览器客户端（真实渲染层）+ 网关：静态托管、/rpc 反代到 core、/health",
+  "scripts": {
+    "build": "node ../desktop/node_modules/vite/bin/vite.js build --config ../desktop/web.vite.config.ts",
+    "start": "node gateway.mjs"
+  }
+}
