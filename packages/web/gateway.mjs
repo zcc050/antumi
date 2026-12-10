@@ -70,6 +70,16 @@ function forward(req, socket, head) {
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? '/', 'http://gateway')
+  // Inside a packaged app the user opens the app entry with no token; hand the browser the core
+  // token once (same origin, this host only) so the real UI loads without a paste step.
+  if (url.pathname === '/' && process.env.WEB_AUTO_TOKEN === '1' && !url.searchParams.get('token')) {
+    const endpoint = core()
+    if (endpoint) {
+      res.writeHead(302, { location: `/?port=${endpoint.port}&token=${encodeURIComponent(endpoint.token)}` })
+      res.end()
+      return
+    }
+  }
   if (url.pathname === '/health') {
     const endpoint = core()
     res.writeHead(200, { 'content-type': 'application/json' })
