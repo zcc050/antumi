@@ -1,5 +1,8 @@
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { installAgent } from './agent-cli-download'
+import { installAgent, resolveBinaryPath } from './agent-cli-download'
 
 type Call = { file: string; args: string[]; options?: { signal?: AbortSignal; env?: NodeJS.ProcessEnv } }
 
@@ -105,5 +108,33 @@ describe('installAgent (acceptance)', () => {
         else process.env[key] = value
       }
     }
+  })
+
+  it('resolves codebuddy to prefix/bin/codebuddy (bin key, not the value path)', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'antumi-bin-'))
+    try {
+      const pkg = path.join(dir, 'lib', 'node_modules', '@tencent-ai', 'codebuddy-code')
+      mkdirSync(pkg, { recursive: true })
+      writeFileSync(path.join(pkg, 'package.json'), JSON.stringify({ bin: { cbc: 'bin/codebuddy', codebuddy: 'bin/codebuddy' } }))
+      expect(resolveBinaryPath('codebuddy', { prefix: dir, platform: 'linux', arch: 'x64', libc: 'glibc' }))
+        .toBe(path.join(dir, 'bin', 'codebuddy'))
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('treats a cancel during the npm preflight as CANCELLED', async () => {
+    const exec = async (_file: string, args: readonly string[]) => {
+      if (args.length === 1 && args[0] === '--version') {
+        const error = new Error('aborted')
+        ;(error as { name?: string }).name = 'AbortError'
+        throw error
+      }
+      return { stdout: '', stderr: '' }
+    }
+    const controller = new AbortController()
+    const res = await installAgent('gemini', { platform: 'linux', arch: 'x64', libc: 'glibc', prefix: '/tmp/x', signal: controller.signal, execFileImpl: exec as never })
+    expect(res.ok).toBe(false)
+    if (!res.ok) expect(res.code).toBe('CANCELLED')
   })
 })

@@ -48,6 +48,7 @@ import { removeCoreEndpoint, antumiPaths, writeCoreEndpoint } from '@antumi/prot
 import { adapterOf } from './agents'
 import { EnvironmentService } from './environment-check'
 import { AgentCliDownloadService } from './agent-cli-download-service'
+import { agentCliAccess } from './agent-cli-access'
 import { AgentRunStore } from './agent-run-store'
 import { ChatTurnStore } from './chat-turn-store'
 import { SmallModelStore } from './small-model-store'
@@ -849,7 +850,15 @@ terminals.onBeforeCloseUpgrade(() => cliMaintenance.reconcile())
 
 const cliDownloader = new AgentCliDownloadService(
   (progress) => server?.broadcast('system.agentCliDownloadProgress', progress),
-  () => environment.check(true)
+  async () => {
+    const detected = await environment.check(true)
+    await cliMaintenance.refreshInstalled(detected).catch(() => {})
+    return detected
+  },
+  {
+    reserve: (agent) => agentCliAccess.reserve(agent),
+    sessions: async () => (await daemon.request('list', {})).sessions,
+  }
 )
 
 const accounts = new AgentAccountStore(paths.agentAccounts, paths.agentAccountHomes, {

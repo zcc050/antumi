@@ -616,7 +616,7 @@ export const rpcMethods = {
   'system.agentCliCatalog': { params: z.object({}), result: AgentCliCatalog },
   'system.downloadAgentCli': { params: z.object({ agent: AgentKind }), result: AgentCliDownloadResult },
   'system.cancelAgentCliDownload': { params: z.object({ agent: AgentKind }), result: z.object({ code: z.string() }) },
-  'system.removeAgentCli': { params: z.object({ agent: AgentKind }), result: z.object({ ok: z.boolean(), code: z.string() }) },
+  'system.removeAgentCli': { params: z.object({ agent: AgentKind }), result: z.object({ ok: z.boolean(), code: z.string(), message: z.string().optional() }) },
   // A conversation's wire log: one stage's page (the newest stage without stageId), and the stages that have one.
   'debug.wire': { params: ConversationRef.extend({ stageId: z.string().optional(), before: z.number().int().nonnegative().optional() }), result: WirePage },
   // New entries of the conversation's wire log arrive as debug.wireEntries while watched.
