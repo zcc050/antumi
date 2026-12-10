@@ -1,9 +1,19 @@
-// Web entry: install the browser shim, ask for the core token if we have none, then load Antumi's
-// real renderer unchanged.
-import './shim'
-
+// Web entry: no window.antumi at all. The renderer already runs as a plain browser when the
+// preload bridge is absent (core-endpoint.ts): it reads ?port=&token= and all desktop capabilities
+// report themselves unavailable. We only make sure the URL carries both before loading it.
 const TOKEN_KEY = 'antumi.web.token'
-const hasToken = (): boolean => Boolean(new URLSearchParams(location.search).get('token') || localStorage.getItem(TOKEN_KEY))
+const query = new URLSearchParams(location.search)
+const stored = localStorage.getItem(TOKEN_KEY)
+
+function ready(): boolean {
+  if (query.get('token')) localStorage.setItem(TOKEN_KEY, query.get('token')!)
+  const token = query.get('token') || stored
+  if (!token) return false
+  if (!query.get('token')) query.set('token', token)
+  if (!query.get('port')) query.set('port', '1')
+  history.replaceState(null, '', `${location.pathname}?${query.toString()}`)
+  return true
+}
 
 function showTokenPrompt(): void {
   const root = document.getElementById('root')
@@ -37,8 +47,5 @@ function showTokenPrompt(): void {
   root.append(card)
 }
 
-if (hasToken()) {
-  void import('../../desktop/src/renderer/src/main')
-} else {
-  showTokenPrompt()
-}
+if (ready()) void import('../../desktop/src/renderer/src/main')
+else showTokenPrompt()

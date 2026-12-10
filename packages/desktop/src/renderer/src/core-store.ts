@@ -1897,7 +1897,9 @@ export function useWireLogShown(): boolean {
 }
 
 export function useBrowserSupported(): boolean {
-  return useCore((s) => s.rpc?.features.includes('browser') ?? false)
+  // A browser needs a desktop host that owns the tabs; core alone (the web client) cannot show one.
+  const feature = useCore((s) => s.rpc?.features.includes('browser') ?? false)
+  return feature && typeof window !== 'undefined' && window.antumi?.browserShow !== undefined
 }
 
 export function useKnowledgeBaseSupported(): boolean {
