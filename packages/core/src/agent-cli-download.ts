@@ -4,15 +4,18 @@ import { execFile as nodeExecFile } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { promisify } from 'node:util'
+import semver from 'semver'
 import type { AgentKind } from '@antumi/protocol'
 import { antumiHome } from '@antumi/protocol/node'
 import { npmEntryOf, isDownloadable, type AgentNpmEntry } from './agent-cli-catalog'
 
 const execFile = promisify(nodeExecFile)
 
-type ExecImpl = (file: string, args: readonly string[], options: { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv; windowsHide: boolean; shell: boolean; signal?: AbortSignal }) => Promise<{ stdout: string; stderr: string }>
+type ExecImpl = (file: string, args: readonly string[], options: { timeout: number; maxBuffer: number; env: NodeJS.ProcessEnv; windowsHide: boolean; shell: boolean; cwd?: string; signal?: AbortSignal }) => Promise<{ stdout: string; stderr: string }>
 
 export const DEFAULT_REGISTRY = 'https://registry.npmmirror.com'
+const PREFLIGHT_TIMEOUT = 15_000
+const MAX_LOG = 4_000
 
 export type DownloadProgress = {
   agent: AgentKind
@@ -41,8 +44,12 @@ export function isSupportedPlatform(platform: NodeJS.Platform = process.platform
 }
 
 const runtimeLibc = (): 'musl' | 'glibc' => {
-  const header = (process.report.getReport() as { header?: { glibcVersionRuntime?: string } }).header
-  return process.platform === 'linux' && !header?.glibcVersionRuntime ? 'musl' : 'glibc'
+  try {
+    const report = typeof process.report?.getReport === 'function' ? process.report.getReport() as { header?: { glibcVersionRuntime?: string } } : null
+    return process.platform === 'linux' && !report?.header?.glibcVersionRuntime ? 'musl' : 'glibc'
+  } catch {
+    return 'glibc'
+  }
 }
 
 // Computed once: catalog() resolves every agent on the settings page, and getReport() is not cheap.
@@ -52,18 +59,21 @@ export function resolveInstallPrefix(home: string = antumiHome()): string {
   return path.join(home, 'npm-global')
 }
 
+const keepNpmAuth = (lower: string) => lower.includes('_authtoken') || lower.includes(':_auth') || lower.includes('_password') || lower.includes('_username')
+
 function buildEnv(): NodeJS.ProcessEnv {
-  const poisoned = new Set([
-    'npm_config_prefix', 'npm_config_global', 'npm_config_cache',
-    'npm_config_userconfig', 'npm_config_globalconfig', 'npm_config_local_prefix',
-    'npm_config_proxy', 'npm_config_https_proxy', 'npm_config_noproxy', 'npm_config_nginx_proxy',
-    // A node process would load these before any package: npm itself runs on node.
-    'node_options', 'node_path',
-  ])
   const env: NodeJS.ProcessEnv = {}
   for (const [key, value] of Object.entries(process.env)) {
     if (value === undefined) continue
-    if (poisoned.has(key.toLowerCase())) continue
+    const lower = key.toLowerCase()
+    // Anything that would point npm, node or the loader somewhere other than this prefix.
+    if (lower === 'node_options' || lower === 'node_path') continue
+    if (lower === 'ld_preload' || lower === 'dyld_insert_libraries') continue
+    if (lower === 'node_tls_reject_unauthorized' || lower === 'node_extra_ca_certs') continue
+    if (lower.startsWith('npm_config_')) {
+      if (lower === 'npm_config_strict_ssl' || lower === 'npm_config_ca' || lower === 'npm_config_cafile') continue
+      if (!keepNpmAuth(lower)) continue
+    }
     env[key] = value
   }
   return { ...env, npm_config_ignore_scripts: 'true', npm_config_update_notifier: 'false', NO_UPDATE_NOTIFIER: '1', NO_COLOR: '1' }
@@ -79,6 +89,20 @@ const redactRegistry = (registry: string): string => {
   } catch { return registry }
 }
 
+// Registry userinfo in any scheme, and common secret query parameters in messages/logs.
+function scrub(registry: string, value: unknown): string {
+  let text = String(value ?? '').replace(/([a-z][a-z0-9+.-]*:\/\/)[^/\s@]+@/gi, '$1***@')
+  text = text.replace(/([?&](?:token|access_token|auth|api_key|apikey|password|secret)=)[^&\s]+/gi, '$1***')
+  try {
+    const url = new URL(registry)
+    for (const secret of [url.username, url.password].filter(Boolean)) {
+      text = text.split(secret).join('***')
+      try { text = text.split(decodeURIComponent(secret)).join('***') } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+  return text.length > MAX_LOG ? `${text.slice(0, MAX_LOG)}…` : text
+}
+
 type LayoutOpts = { prefix: string; platform: NodeJS.Platform; arch: string; libc: 'musl' | 'glibc' }
 
 function nativeLayout(entry: AgentNpmEntry, opts: LayoutOpts) {
@@ -87,6 +111,7 @@ function nativeLayout(entry: AgentNpmEntry, opts: LayoutOpts) {
   if (!['linux', 'darwin'].includes(platform) || !['x64', 'arm64'].includes(arch)) return undefined
   const pkgBase = entry.package
   const opencode = pkgBase === '@opencode/cli'
+  const binName = opencode ? 'opencode' : 'claude'
   const baseline = opencode && arch === 'x64' ? '-baseline' : ''
   const suffix = platform === 'linux' && libc === 'musl' ? '-musl' : ''
   const pkg = `${pkgBase}-${platform}-${arch}${baseline}${suffix}`
@@ -94,11 +119,28 @@ function nativeLayout(entry: AgentNpmEntry, opts: LayoutOpts) {
   const wrapper = path.join(modules, pkgBase)
   const candidates = [path.join(modules, pkg), path.join(wrapper, 'node_modules', pkg)]
   const directory = candidates.find((dir) => fs.existsSync(path.join(dir, 'package.json'))) ?? candidates[0] ?? path.join(modules, pkg)
-  const binName = opencode ? 'opencode' : 'claude'
   const executable = path.join(directory, ...(opencode ? ['bin'] : []), binName)
-  return { pkg, wrapper, directory, executable }
+  return { pkg, wrapper, directory, executable, binName }
 }
 
+const SAFE_BIN = /^[A-Za-z0-9._-]+$/
+
+/** npm 全局安装时 <prefix>/bin/<name> 的 name 是 bin 对象的 **键**（值才是文件路径）。 */
+function binNameOf(entry: AgentNpmEntry, prefix: string): string | null {
+  if (entry.native) return entry.package === '@opencode/cli' ? 'opencode' : 'claude'
+  const pkgJsonPath = path.join(prefix, 'lib', 'node_modules', entry.package, 'package.json')
+  try {
+    const bin = (JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as { bin?: string | Record<string, string> }).bin
+    const preferred = entry.bin && typeof bin === 'object' && bin !== null && Object.hasOwn(bin, entry.bin) ? entry.bin : null
+    const name = preferred ?? (typeof bin === 'string' ? path.basename(entry.package) : bin ? Object.keys(bin)[0] : undefined) ?? path.basename(entry.package)
+    return SAFE_BIN.test(name) ? name : null
+  } catch {
+    const fallback = path.basename(entry.package)
+    return SAFE_BIN.test(fallback) ? fallback : null
+  }
+}
+
+/** The executable the user (and detection) actually runs: <prefix>/bin/<name>. */
 export function resolveBinaryPath(agent: AgentKind, opts: Partial<LayoutOpts> = {}): string | null {
   const entry = npmEntryOf(agent)
   if (!entry) return null
@@ -110,21 +152,13 @@ export function resolveBinaryPath(agent: AgentKind, opts: Partial<LayoutOpts> = 
   const libc = opts.libc ?? TARGET.libc
   const native = nativeLayout(entry, { prefix, platform, arch, libc })
   if (native === undefined) return null
-  if (native) return native.executable
-  const pkgJsonPath = path.join(prefix, 'lib', 'node_modules', entry.package, 'package.json')
-  try {
-    const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8')) as { bin?: string | Record<string, string> }
-    const binField = pkgJson.bin
-    const fallback = path.basename(entry.package)
-    const binName = typeof binField === 'string'
-      ? fallback
-      : binField
-        ? (entry.bin ? binField[entry.bin] : undefined) ?? Object.keys(binField)[0] ?? fallback
-        : fallback
-    return path.join(prefix, 'bin', binName)
-  } catch {
-    return path.join(prefix, 'bin', path.basename(entry.package))
-  }
+  const name = native ? native.binName : binNameOf(entry, prefix)
+  if (!name) return null
+  const candidate = path.join(prefix, 'bin', name)
+  // Never return a path outside the prefix (a malicious package.json bin name cannot escape).
+  const relative = path.relative(prefix, candidate)
+  if (relative.startsWith('..') || path.isAbsolute(relative)) return null
+  return candidate
 }
 
 function verifyNative(entry: AgentNpmEntry, opts: LayoutOpts): void {
@@ -136,22 +170,22 @@ function verifyNative(entry: AgentNpmEntry, opts: LayoutOpts): void {
   }
   const wrapper = JSON.parse(fs.readFileSync(path.join(native.wrapper, 'package.json'), 'utf8')) as { name?: string; version?: string; optionalDependencies?: Record<string, string> }
   const installed = JSON.parse(fs.readFileSync(path.join(native.directory, 'package.json'), 'utf8')) as { name?: string; version?: string }
+  const range = wrapper.optionalDependencies?.[native.pkg]
   if (wrapper.name !== entry.package || installed.name !== native.pkg || !installed.version
-    || installed.version !== wrapper.version || wrapper.optionalDependencies?.[native.pkg] !== installed.version) {
+    || installed.version !== wrapper.version || !range || !semver.satisfies(installed.version, range)) {
     throw new Error('Native package identity/version does not match the allowlisted wrapper dependency.')
   }
 }
 
-function scrub(registry: string, value: unknown): string {
-  let text = String(value ?? '')
-  try {
-    const url = new URL(registry)
-    for (const secret of [url.username, url.password].filter(Boolean)) {
-      text = text.split(secret).join('***')
-      try { text = text.split(decodeURIComponent(secret)).join('***') } catch { /* ignore */ }
-    }
-  } catch { /* ignore */ }
-  return text.replace(/https:\/\/[^\s]+/gi, redactRegistry)
+// --ignore-scripts leaves the wrapper's bin a stub that expects a postinstall to run; point the
+// PATH entry we install at the platform binary we just verified instead.
+function relinkNativeBin(entry: AgentNpmEntry, opts: LayoutOpts): void {
+  const native = nativeLayout(entry, opts)
+  if (!native) return
+  const link = path.join(opts.prefix, 'bin', native.binName)
+  fs.mkdirSync(path.dirname(link), { recursive: true })
+  fs.rmSync(link, { force: true })
+  fs.symlinkSync(path.relative(path.dirname(link), native.executable), link)
 }
 
 export async function installAgent(agent: AgentKind, options: {
@@ -164,18 +198,16 @@ export async function installAgent(agent: AgentKind, options: {
   arch?: string
   libc?: 'musl' | 'glibc'
   onProgress?: (e: DownloadProgress) => void
-  /** 取消信号：npm 子进程收到 abort 即被 kill。 */
   signal?: AbortSignal
-  /** 测试用：替换真实 execFile（同一 argv/env 契约），避免走网络。 */
   execFileImpl?: ExecImpl
 } = {}): Promise<InstallResult> {
-  const platform = options.platform ?? process.platform
+  const platform = options.platform ?? TARGET.platform
   const prefix = options.prefix ?? resolveInstallPrefix()
   const registry = options.registry ?? DEFAULT_REGISTRY
   const npmPath = options.npmPath ?? process.env.ANTUMI_NPM_PATH ?? 'npm'
   const timeout = options.timeout ?? 180_000
-  const arch = options.arch ?? process.arch
-  const libc = options.libc ?? runtimeLibc()
+  const arch = options.arch ?? TARGET.arch
+  const libc = options.libc ?? TARGET.libc
 
   const entry = npmEntryOf(agent)
   if (!entry || !isDownloadable(agent) || entry.aliasOf) {
@@ -184,6 +216,10 @@ export async function installAgent(agent: AgentKind, options: {
   if (!isSupportedPlatform(platform)) {
     return { ok: false, code: 'UNSUPPORTED_PLATFORM', agent, message: '仅支持 Linux/macOS；Windows 不提供一键安装。' }
   }
+  if (options.signal?.aborted) {
+    emit(options.onProgress, { agent, phase: 'cancelled', status: 'failed', step: 0, message: '已取消' })
+    return { ok: false, code: 'CANCELLED', agent, message: '已取消' }
+  }
   try {
     if (new URL(registry).protocol !== 'https:') throw new Error()
   } catch {
@@ -191,24 +227,29 @@ export async function installAgent(agent: AgentKind, options: {
   }
   if (!path.isAbsolute(prefix)) return { ok: false, code: 'PRIVATE_PREFIX_REQUIRED', agent, message: 'prefix 必须是绝对路径' }
 
+  try { fs.mkdirSync(prefix, { recursive: true }) } catch { /* npm will report it */ }
   const args = [
     'install', '--global', '--ignore-scripts', '--prefix', prefix,
     '--registry', registry, '--cache', path.join(prefix, '.npm-cache'),
-    '--userconfig', '/dev/null', '--no-audit', '--no-fund', entry.package,
+    '--userconfig', '/dev/null', '--strict-ssl', '--no-audit', '--no-fund', entry.package,
   ]
   const exec: ExecImpl = options.execFileImpl ?? (execFile as unknown as ExecImpl)
-  const run = (file: string, argv: string[]) => exec(file, argv, {
-    timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024, shell: false, env: buildEnv(), signal: options.signal,
+  const run = (file: string, argv: string[], runTimeout = timeout) => exec(file, argv, {
+    timeout: runTimeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024, shell: false, env: buildEnv(), cwd: prefix, signal: options.signal,
   })
 
   // A desktop user often has no npm; say so instead of failing with a bare ENOENT later.
   try {
-    await run(npmPath, ['--version'])
+    await run(npmPath, ['--version'], PREFLIGHT_TIMEOUT)
   } catch (error) {
-    const code = (error as { code?: string }).code
-    const missing = code === 'ENOENT' || code === 'ENOTFOUND' || code === 'EACCES'
+    const err = error as { message?: string; name?: string; code?: string }
+    if (err.name === 'AbortError' || err.code === 'ABORT_ERR' || options.signal?.aborted) {
+      emit(options.onProgress, { agent, phase: 'cancelled', status: 'failed', step: 0, message: '已取消' })
+      return { ok: false, code: 'CANCELLED', agent, message: '已取消' }
+    }
+    const missing = err.code === 'ENOENT' || err.code === 'ENOTFOUND'
     emit(options.onProgress, { agent, phase: 'failed', status: 'failed', step: 1, message: missing ? '未找到 npm' : 'npm 无法运行' })
-    return { ok: false, code: missing ? 'NPM_MISSING' : 'NPM_UNAVAILABLE', agent, message: missing ? '未找到 npm：请先安装 Node.js/npm，或设置 ANTUMI_NPM_PATH' : 'npm 无法运行' }
+    return { ok: false, code: missing ? 'NPM_MISSING' : 'NPM_UNAVAILABLE', agent, message: missing ? '未找到 npm：请先安装 Node.js/npm，或设置 ANTUMI_NPM_PATH' : `npm 无法运行：${scrub(registry, err.message ?? '')}` }
   }
 
   emit(options.onProgress, { agent, phase: 'install', status: 'started', step: 1, package: entry.package, registry: redactRegistry(registry), message: `安装 ${entry.package}` })
@@ -217,8 +258,7 @@ export async function installAgent(agent: AgentKind, options: {
     emit(options.onProgress, { agent, phase: 'install', status: 'completed', step: 2, log: scrub(registry, out.stdout) })
   } catch (error) {
     const err = error as { message?: string; name?: string; code?: number | string; killed?: boolean; stdout?: string; stderr?: string }
-    const aborted = err.name === 'AbortError' || err.code === 'ABORT_ERR'
-    if (aborted) {
+    if (err.name === 'AbortError' || err.code === 'ABORT_ERR' || options.signal?.aborted) {
       emit(options.onProgress, { agent, phase: 'cancelled', status: 'failed', step: 1, message: '已取消' })
       return { ok: false, code: 'CANCELLED', agent, message: '已取消' }
     }
@@ -231,6 +271,7 @@ export async function installAgent(agent: AgentKind, options: {
   emit(options.onProgress, { agent, phase: 'verify', status: 'started', step: 3, package: entry.package })
   try {
     verifyNative(entry, { prefix, platform, arch, libc })
+    relinkNativeBin(entry, { prefix, platform, arch, libc })
     const executable = resolveBinaryPath(agent, { prefix, platform, arch, libc })
     if (!executable) throw new Error('无法解析二进制路径')
     const verified = await run(executable, ['--version'])
@@ -247,7 +288,7 @@ export async function installAgent(agent: AgentKind, options: {
     return { ok: true, code: 'INSTALLED', agent, package: entry.package, prefix, executable, version }
   } catch (error) {
     const err = error as { message?: string; name?: string; code?: string; stdout?: string; stderr?: string }
-    if (err.name === 'AbortError' || err.code === 'ABORT_ERR') {
+    if (err.name === 'AbortError' || err.code === 'ABORT_ERR' || options.signal?.aborted) {
       emit(options.onProgress, { agent, phase: 'cancelled', status: 'failed', step: 3, message: '已取消' })
       return { ok: false, code: 'CANCELLED', agent, message: '已取消' }
     }
@@ -259,18 +300,19 @@ export async function installAgent(agent: AgentKind, options: {
 export async function uninstallAgent(agent: AgentKind, options: {
   prefix?: string; npmPath?: string; timeout?: number; platform?: NodeJS.Platform
 } = {}): Promise<{ ok: boolean; code: string; agent: AgentKind; message?: string }> {
-  const platform = options.platform ?? process.platform
+  const platform = options.platform ?? TARGET.platform
   const prefix = options.prefix ?? resolveInstallPrefix()
   const npmPath = options.npmPath ?? process.env.ANTUMI_NPM_PATH ?? 'npm'
   const timeout = options.timeout ?? 180_000
   const entry = npmEntryOf(agent)
   if (!entry) return { ok: false, code: 'UNSUPPORTED_AGENT', agent, message: '不在 catalog' }
   if (!isSupportedPlatform(platform)) return { ok: false, code: 'UNSUPPORTED_PLATFORM', agent, message: '仅 Linux/macOS' }
-  const args = ['uninstall', '--global', '--prefix', prefix, entry.package]
+  const args = ['uninstall', '--global', '--prefix', prefix, '--ignore-scripts', '--userconfig', '/dev/null', '--no-audit', '--no-fund', entry.package]
   try {
-    await execFile(npmPath, args, { timeout, windowsHide: true, maxBuffer: 1024 * 1024, shell: false, env: buildEnv() })
+    await promisify(nodeExecFile)(npmPath, args, { timeout, windowsHide: true, maxBuffer: 1024 * 1024, shell: false, env: buildEnv(), cwd: prefix })
     return { ok: true, code: 'UNINSTALLED', agent }
   } catch (error) {
-    return { ok: false, code: 'UNINSTALL_FAILED', agent, message: String((error as { message?: string }).message ?? error) }
+    const err = error as { message?: string }
+    return { ok: false, code: 'UNINSTALL_FAILED', agent, message: scrub('', err.message) }
   }
 }
